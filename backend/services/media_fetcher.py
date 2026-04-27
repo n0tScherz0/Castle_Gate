@@ -1,5 +1,8 @@
 # backend/services/media_fetcher.py
-# Purpose: Filter scraped posts and download candidate videos.
+# Purpose: Download validated candidate media files.
+#          - URL pre-validated with HEAD request before any download attempt.
+#          - No stub files — failed candidates are silently skipped.
+#          - Only real downloaded files are returned in the results list.
 
 import hashlib
 import logging
@@ -14,110 +17,76 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-# ── Constants ────────────────────────────────────────────────────────────────
-
+# ── Constants ─────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).resolve().parents[2]
 CANDIDATES_DIR = BASE_DIR / "storage" / "candidates"
 CANDIDATES_DIR.mkdir(parents=True, exist_ok=True)
 
-DOWNLOAD_CAP = 20  # max candidates per pipeline run
+DOWNLOAD_CAP = 20   # max candidates attempted per pipeline run
+URL_TIMEOUT   = 10  # seconds for HEAD pre-validation
+DL_TIMEOUT    = 120 # seconds for yt-dlp subprocess
+HTTP_TIMEOUT  = 30  # seconds for direct HTTP stream
 
 VIDEO_DOMAINS = {
     "v.redd.it", "youtube.com", "youtu.be", "streamable.com",
-    "clips.twitch.tv", "twitter.com", "x.com", "medal.tv", "gfycat.com",
+    "clips.twitch.tv", "twitter.com", "x.com", "medal.tv",
+    "gfycat.com", "imgur.com", "i.imgur.com",
+}
+
+_DOWNLOAD_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    )
 }
 
 
-# ── Filtering ────────────────────────────────────────────────────────────────
-
-def _domain_matches(url: str) -> bool:
-    """Return True if the URL's domain is in the known video-hosting list."""
-    try:
-        host = urlparse(url).netloc.lower()
-        return any(host == d or host.endswith("." + d) for d in VIDEO_DOMAINS)
-    except Exception:
-        return False
-
-
-def _title_matches(
-    title: str,
-    sport: Optional[str],
-    teams: Optional[str],
-    players: Optional[str],
-    event: Optional[str],
-) -> bool:
-    """
-    Return True if the post title contains at least one keyword token
-    from the user-supplied metadata (case-insensitive, min token length 3).
-    """
-    lower_title = title.lower()
-    sources = []
-    for raw in [sport, teams, players, event]:
-        if raw:
-            sources.extend(raw.replace(",", " ").split())
-    tokens = [t.lower() for t in sources if len(t) >= 3]
-    return any(tok in lower_title for tok in tokens)
-
-
-def filter_posts(
-    posts: list[dict],
-    sport: Optional[str],
-    teams: Optional[str],
-    players: Optional[str],
-    event: Optional[str],
-) -> list[dict]:
-    """
-    Apply the three-criteria filter from Stage 4 of the pipeline spec.
-
-    A post is kept if ANY of:
-      (a) Its URL matches a known video-hosting domain.
-      (b) is_video == True.
-      (c) Title contains at least one keyword token (≥ 3 chars).
-
-    Parameters
-    ----------
-    posts  : list of raw post dicts from reddit_scraper
-    sport, teams, players, event : user-supplied metadata strings
-
-    Returns
-    -------
-    list[dict] — subset of posts that passed at least one criterion
-    """
-    filtered = []
-    for post in posts:
-        url = post.get("url", "")
-        title = post.get("title", "")
-        is_video = post.get("is_video", False)
-
-        if (
-            _domain_matches(url)
-            or is_video
-            or _title_matches(title, sport, teams, players, event)
-        ):
-            filtered.append(post)
-
-    return filtered
-
-
-# ── Download ─────────────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _candidate_id() -> str:
     """Generate a unique candidate ID: candidate_{8hex}."""
-    return "candidate_" + hashlib.md5(str(time.time_ns()).encode()).hexdigest()[:8]
+    raw = f"{time.time_ns()}{os.getpid()}"
+    return "candidate_" + hashlib.sha256(raw.encode()).hexdigest()[:8]
+
+
+def _pre_validate_url(url: str) -> bool:
+    """
+    Perform a HEAD request to check the URL is reachable and returns 2xx.
+    Falls back to a streaming GET (read 0 bytes) if HEAD is rejected.
+
+    Returns True if the URL appears accessible, False otherwise.
+    """
+    if not url:
+        return False
+    try:
+        resp = requests.head(
+            url, headers=_DOWNLOAD_HEADERS, timeout=URL_TIMEOUT,
+            allow_redirects=True,
+        )
+        if resp.status_code < 400:
+            return True
+        # Some servers reject HEAD — try GET with immediate close
+        with requests.get(
+            url, headers=_DOWNLOAD_HEADERS, stream=True, timeout=URL_TIMEOUT,
+        ) as r:
+            if r.status_code < 400:
+                return True
+        logger.warning("[downloader] URL unreachable (%d): %s — skipped", resp.status_code, url)
+        return False
+    except Exception as exc:
+        logger.warning("[downloader] URL pre-validation failed: %s — %s — skipped", url, exc)
+        return False
 
 
 def _try_ytdlp(url: str, out_path: Path) -> bool:
     """
-    Attempt to download a video using yt-dlp.
+    Attempt to download via yt-dlp. Returns True if a real file was written.
 
     Parameters
     ----------
-    url      : source URL
-    out_path : destination file path (without extension — yt-dlp adds it)
-
-    Returns
-    -------
-    bool — True if download succeeded and a file now exists
+    url      : source URL to download
+    out_path : destination path (yt-dlp may append extension)
     """
     try:
         cmd = [
@@ -129,125 +98,153 @@ def _try_ytdlp(url: str, out_path: Path) -> bool:
             "--merge-output-format", "mp4",
             "--no-playlist",
             "--socket-timeout", "30",
+            "--add-header", f"User-Agent:{_DOWNLOAD_HEADERS['User-Agent']}",
             url,
         ]
-        result = subprocess.run(cmd, timeout=120, capture_output=True)
-        if result.returncode == 0 and out_path.exists():
+        result = subprocess.run(cmd, timeout=DL_TIMEOUT, capture_output=True)
+        if result.returncode == 0 and out_path.exists() and out_path.stat().st_size > 1024:
             return True
-        # yt-dlp may append .mp4 itself
+        # yt-dlp sometimes appends .mp4 automatically
         mp4 = Path(str(out_path) + ".mp4")
-        if mp4.exists():
+        if mp4.exists() and mp4.stat().st_size > 1024:
             mp4.rename(out_path)
             return True
         return False
     except Exception as exc:
-        logger.debug("yt-dlp failed for %s: %s", url, exc)
+        logger.debug("[downloader] yt-dlp failed for %s: %s", url, exc)
         return False
 
 
 def _try_http_stream(url: str, out_path: Path) -> bool:
     """
-    Attempt a direct HTTP GET stream download for the given URL.
-
-    Parameters
-    ----------
-    url      : direct media URL
-    out_path : destination .mp4 file path
-
-    Returns
-    -------
-    bool — True if a non-empty file was written
+    Attempt a direct HTTP GET stream download. Returns True if a non-empty
+    video file was written.
     """
     try:
-        headers = {"User-Agent": "AntiGravity/1.0"}
-        with requests.get(url, stream=True, timeout=30, headers=headers) as resp:
+        with requests.get(
+            url, stream=True, timeout=HTTP_TIMEOUT, headers=_DOWNLOAD_HEADERS,
+        ) as resp:
             resp.raise_for_status()
             content_type = resp.headers.get("content-type", "")
             if "video" not in content_type and "octet-stream" not in content_type:
                 return False
             with open(out_path, "wb") as fh:
                 for chunk in resp.iter_content(chunk_size=65536):
-                    fh.write(chunk)
+                    if chunk:
+                        fh.write(chunk)
         return out_path.exists() and out_path.stat().st_size > 1024
     except Exception as exc:
-        logger.debug("HTTP stream failed for %s: %s", url, exc)
+        logger.debug("[downloader] HTTP stream failed for %s: %s", url, exc)
         return False
 
 
-def _write_stub(candidate_id: str, url: str) -> Path:
+# ── Main download function ────────────────────────────────────────────────────
+
+def download_candidates(ranked_posts: list[dict], video_id: str) -> list[dict]:
     """
-    Write a stub text file when all download methods fail.
-
-    Parameters
-    ----------
-    candidate_id : unique candidate identifier
-    url          : original source URL
-
-    Returns
-    -------
-    Path to the stub file
-    """
-    stub_path = CANDIDATES_DIR / f"{candidate_id}.stub.txt"
-    stub_path.write_text(f"SOURCE_URL: {url}\nSTATUS: download_failed\n")
-    return stub_path
-
-
-def download_candidates(filtered_posts: list[dict], video_id: str) -> list[dict]:
-    """
-    Download up to DOWNLOAD_CAP filtered posts as local video files.
+    Download up to DOWNLOAD_CAP ranked posts as local video files.
 
     Download strategy per post:
-      1. yt-dlp  (handles Reddit, YouTube, Streamable, Twitter …)
-      2. Direct HTTP GET stream
-      3. Write stub .txt if both fail
+      0. URL pre-validation (HEAD request) — skip if unreachable.
+      1. yt-dlp  — handles Reddit, YouTube, Streamable, Twitter, etc.
+      2. Direct HTTP GET stream — for direct video URLs.
+      3. If both fail — skip silently (no stub files).
+
+    Only candidates with a successfully downloaded file are returned.
 
     Parameters
     ----------
-    filtered_posts : output of filter_posts()
-    video_id       : parent upload video_id (for logging context)
+    ranked_posts : output of candidate_ranker.rank_candidates()
+    video_id     : parent upload video_id (for logging context)
 
     Returns
     -------
-    list[dict] — one dict per candidate:
-        candidate_id, title, source_url, local_path, subreddit
+    list[dict] — one dict per successfully downloaded candidate, containing
+                 all fields needed to persist a Candidate row.
     """
-    results = []
-    capped = filtered_posts[:DOWNLOAD_CAP]
+    results: list[dict] = []
+    capped = ranked_posts[:DOWNLOAD_CAP]
+    attempted = 0
+    downloaded = 0
 
     for post in capped:
+        attempted += 1
         cid = _candidate_id()
-        url = post.get("url", "")
-        permalink = post.get("permalink", url)
-        title = post.get("title", "")
-        subreddit = post.get("subreddit", "")
-        out_path = CANDIDATES_DIR / f"{cid}.mp4"
+        media_url  = post.get("media_url") or ""
+        reddit_url = post.get("reddit_url") or ""
+        title      = post.get("title", "")
+        subreddit  = post.get("subreddit", "")
+        out_path   = CANDIDATES_DIR / f"{cid}.mp4"
+
+        # Choose the URL to download: prefer resolved media_url, fall back to reddit_url
+        download_url = media_url or reddit_url
+        if not download_url:
+            logger.warning("[%s] Candidate %s has no downloadable URL — skipped.", video_id, cid)
+            continue
+
+        # ── Step 0: URL pre-validation ────────────────────────────────────────
+        if not _pre_validate_url(download_url):
+            # Try reddit permalink as fallback source for yt-dlp
+            if reddit_url and reddit_url != download_url and _pre_validate_url(reddit_url):
+                download_url = reddit_url
+            else:
+                logger.warning("[%s] Skipping unreachable candidate: %s", video_id, download_url)
+                continue
 
         local_path: Optional[str] = None
 
-        # Strategy 1 — yt-dlp
-        if _try_ytdlp(url, out_path):
+        # ── Step 1: yt-dlp ────────────────────────────────────────────────────
+        if _try_ytdlp(download_url, out_path):
             local_path = str(out_path)
-            logger.info("[%s] yt-dlp OK: %s", video_id, url)
+            logger.info("[%s] yt-dlp OK: %s → %s", video_id, download_url, out_path.name)
 
-        # Strategy 2 — HTTP stream
-        elif _try_http_stream(url, out_path):
+        # ── Step 2: HTTP stream ───────────────────────────────────────────────
+        elif _try_http_stream(download_url, out_path):
             local_path = str(out_path)
-            logger.info("[%s] HTTP stream OK: %s", video_id, url)
+            logger.info("[%s] HTTP stream OK: %s → %s", video_id, download_url, out_path.name)
 
-        # Strategy 3 — stub
+        # ── Step 3: Both failed — skip ────────────────────────────────────────
         else:
-            stub = _write_stub(cid, url)
-            local_path = str(stub)
-            logger.warning("[%s] Both methods failed — stub written: %s", video_id, stub)
+            logger.warning(
+                "[%s] All download methods failed for %s — candidate skipped.",
+                video_id, download_url,
+            )
+            # Clean up any partial file
+            if out_path.exists():
+                out_path.unlink(missing_ok=True)
+            continue
 
+        downloaded += 1
         results.append(
             {
-                "candidate_id": cid,
-                "title": title,
-                "source_url": permalink,
-                "local_path": local_path,
-                "subreddit": subreddit,
+                "candidate_id":    cid,
+                "title":           title,
+                "source_url":      reddit_url,   # Reddit permalink
+                "reddit_url":      reddit_url,
+                "media_url":       media_url,
+                "local_path":      local_path,
+                "subreddit":       subreddit,
+                "upvotes":         post.get("upvotes", 0),
+                "created_utc":     post.get("created_utc", 0.0),
+                "source_validated": post.get("source_validated", True),
+                "relevance_score": post.get("relevance_score", 0.0),
             }
         )
 
+    logger.info(
+        "[%s] Download complete. attempted=%d downloaded=%d skipped=%d",
+        video_id, attempted, downloaded, attempted - downloaded,
+    )
     return results
+
+
+# ── Legacy filter_posts kept for import compatibility ─────────────────────────
+# The new pipeline does not call this — filtering is handled by post_validator
+# and candidate_ranker. Retained only to avoid ImportError if anything imports it.
+
+def filter_posts(posts, sport=None, teams=None, players=None, event=None):
+    """
+    Deprecated. No-op passthrough — returns posts unmodified.
+    Filtering is now performed by post_validator and candidate_ranker.
+    """
+    return posts

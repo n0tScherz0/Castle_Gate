@@ -5,13 +5,14 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
     Text,
-    Boolean,
 )
 from sqlalchemy.orm import relationship
 
@@ -53,11 +54,14 @@ class Upload(Base):
     upload_time = Column(DateTime, default=_now)
     status = Column(String(32), default="uploaded")
 
-    # Search metadata
+    # Basic search metadata (kept for backward compat with history page)
     sport = Column(String(64), nullable=True)
     teams = Column(Text, nullable=True)          # comma-separated
     players = Column(Text, nullable=True)        # comma-separated
     event_keywords = Column(Text, nullable=True) # comma-separated
+
+    # Full structured discovery constraints (JSON string)
+    discovery_constraints = Column(Text, nullable=True)
 
     job = relationship("Job", back_populates="upload", uselist=False, cascade="all, delete-orphan")
     candidates = relationship("Candidate", back_populates="upload", cascade="all, delete-orphan")
@@ -72,11 +76,21 @@ class Candidate(Base):
 
     candidate_id = Column(String(24), primary_key=True)   # candidate_{8hex}
     video_id = Column(String(16), ForeignKey("uploads.video_id"), nullable=False)
+
+    # Core fields
     title = Column(Text, nullable=False)
-    source_url = Column(Text, nullable=False)
+    source_url = Column(Text, nullable=False)       # Reddit permalink
     local_path = Column(Text, nullable=True)
     subreddit = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=_now)
+
+    # Extended fields from real scraper
+    reddit_url = Column(Text, nullable=True)        # https://reddit.com/...
+    media_url = Column(Text, nullable=True)         # resolved media URL
+    upvotes = Column(Integer, default=0)
+    created_utc = Column(Float, nullable=True)      # Unix timestamp from Reddit
+    source_validated = Column(Boolean, default=True)
+    relevance_score = Column(Float, default=0.0)
 
     upload = relationship("Upload", back_populates="candidates")
 
@@ -93,7 +107,8 @@ class Job(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     status = Column(String(32), default="uploaded")
-    queries_used = Column(Text, nullable=True)  # JSON string
+    queries_used = Column(Text, nullable=True)       # JSON string
+    discovery_constraints = Column(Text, nullable=True)  # JSON string (mirrored from upload)
     total_scraped = Column(Integer, default=0)
     total_filtered = Column(Integer, default=0)
     total_downloaded = Column(Integer, default=0)

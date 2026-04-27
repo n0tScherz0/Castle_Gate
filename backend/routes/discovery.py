@@ -3,9 +3,10 @@
 # Endpoints: POST /discover  GET /status/{video_id}  GET /results/{video_id}
 
 import json
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.db.database import get_db
@@ -19,11 +20,40 @@ router = APIRouter(tags=["discovery"])
 # ── Schemas ───────────────────────────────────────────────────────────────────
 
 class DiscoverRequest(BaseModel):
-    """Request body for POST /discover."""
+    """Request body for POST /discover — full structured discovery constraints."""
     video_id: str
 
+    # Core sport/event identifiers
+    sport: Optional[str] = None
+    league: Optional[str] = None
+    team1: Optional[str] = None
+    team2: Optional[str] = None
+    players: Optional[str] = None          # comma-separated player names
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+    # Event specifics
+    event_type: Optional[str] = None       # e.g. "century", "goal", "knockout"
+    event_minute: Optional[str] = None     # e.g. "88", "over 47", "Q4"
+    scoreline: Optional[str] = None        # e.g. "2-1", "103-98"
+
+    # Temporal filters
+    match_date: Optional[str] = None       # ISO date YYYY-MM-DD
+    approx_time: Optional[str] = None      # e.g. "21:30 UTC"
+    search_window_days: int = Field(default=7, ge=1, le=30)
+
+    # Search behaviour
+    search_mode: str = Field(default="relevance")
+    max_results: int = Field(default=20, ge=5, le=50)
+    min_upvotes: int = Field(default=0, ge=0)
+    include_crossposts: bool = True
+    only_media_posts: bool = True
+
+    # Content hints
+    approx_clip_duration: Optional[str] = None
+    viral_expected: bool = False
+    preferred_subreddits: List[str] = Field(default_factory=list)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 STAGE_ORDER = [
     "uploaded",
@@ -34,7 +64,7 @@ STAGE_ORDER = [
     "completed",
 ]
 
-TERMINAL_STATUSES = {"completed", "completed_mock", "failed"}
+TERMINAL_STATUSES = {"completed", "failed"}
 
 
 def _stage_index(status_str: str) -> int:
@@ -42,7 +72,7 @@ def _stage_index(status_str: str) -> int:
     try:
         return STAGE_ORDER.index(status_str)
     except ValueError:
-        return len(STAGE_ORDER) - 1  # treat unknown as complete
+        return len(STAGE_ORDER) - 1
 
 
 def _assert_ownership(job: Job, user: User) -> None:
@@ -65,13 +95,13 @@ def start_discovery(
     """
     Trigger the 6-stage discovery pipeline for a previously uploaded video.
 
-    Validates that the video_id exists and belongs to the requesting user,
-    then spawns the pipeline in a daemon thread.  Returns immediately with
-    the current (initial) status.
+    Accepts the full structured discovery constraints, persists them to the
+    Upload and Job rows, then spawns the pipeline in a daemon thread.
+    Returns immediately with the current (initial) status.
 
     Parameters
     ----------
-    payload      : JSON body with { video_id }
+    payload      : JSON body with video_id + all discovery constraints
     current_user : authenticated user
 
     Returns
@@ -97,8 +127,27 @@ def start_discovery(
             "message": "Pipeline already running or completed.",
         }
 
-    # Reset counters so a re-run starts clean
+    # ── Serialize the full constraints payload ─────────────────────────────────
+    constraints_dict = payload.model_dump(exclude={"video_id"})
+    constraints_json = json.dumps(constraints_dict)
+
+    # ── Update Upload with constraints + backward-compat fields ───────────────
+    upload.discovery_constraints = constraints_json
+    upload.sport = payload.sport or upload.sport
+    # teams = team1 + team2 for history page compatibility
+    teams_parts = [t for t in [payload.team1, payload.team2] if t]
+    if teams_parts:
+        upload.teams = ", ".join(teams_parts)
+    if payload.players:
+        upload.players = payload.players
+    # event_keywords = league + event_type for history compat
+    event_parts = [t for t in [payload.league, payload.event_type] if t]
+    if event_parts:
+        upload.event_keywords = " ".join(event_parts)
+
+    # ── Reset job counters for a clean run ────────────────────────────────────
     job.status = "uploaded"
+    job.discovery_constraints = constraints_json
     job.total_scraped = 0
     job.total_filtered = 0
     job.total_downloaded = 0
@@ -123,7 +172,7 @@ def get_status(
     """
     Return the current pipeline status and stage counts for a job.
 
-    Designed for polling by the frontend every 2 seconds.
+    Designed for polling by the frontend every few seconds.
 
     Parameters
     ----------
@@ -162,9 +211,6 @@ def get_results(
     """
     Return the final structured JSON result for a completed job.
 
-    Schema matches Section 5 of the spec exactly.  If the job has not
-    yet completed, returns its current status with empty candidates.
-
     Parameters
     ----------
     video_id     : the vid_{8hex} identifier
@@ -172,7 +218,8 @@ def get_results(
 
     Returns
     -------
-    JSON matching the Section 5 schema (see spec).
+    JSON with video_id, queries_used, candidates (with all extended fields),
+    metadata counters, and status.
     """
     job = db.query(Job).filter(Job.video_id == video_id).first()
     if not job:
@@ -192,10 +239,16 @@ def get_results(
     )
     candidates = [
         {
-            "title": c.title,
-            "source_url": c.source_url,
-            "local_path": c.local_path,
-            "subreddit": c.subreddit,
+            "title":            c.title,
+            "source_url":       c.source_url,
+            "reddit_url":       c.reddit_url,
+            "media_url":        c.media_url,
+            "local_path":       c.local_path,
+            "subreddit":        c.subreddit,
+            "upvotes":          c.upvotes,
+            "created_utc":      c.created_utc,
+            "source_validated": c.source_validated,
+            "relevance_score":  c.relevance_score,
         }
         for c in candidates_raw
     ]
@@ -205,9 +258,9 @@ def get_results(
         "queries_used": queries_used,
         "candidates": candidates,
         "metadata": {
-            "total_scraped": job.total_scraped,
-            "filtered": job.total_filtered,
-            "downloaded": job.total_downloaded,
+            "total_scraped":  job.total_scraped,
+            "filtered":       job.total_filtered,
+            "downloaded":     job.total_downloaded,
         },
         "status": job.status,
     }
