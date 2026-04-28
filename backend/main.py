@@ -27,6 +27,7 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-8s  %(name)s — %(message)s",
 )
 logger = logging.getLogger(__name__)
+logger.info("🔧 Environment loaded.")
 
 # ── Ensure storage directories exist ─────────────────────────────────────────
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -61,7 +62,7 @@ with SessionLocal() as _db:
     """))
     _db.commit()
 
-logger.info("Database tables initialised.")
+logger.info("✅ Database tables initialised.")
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -76,15 +77,21 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# Allow Streamlit (default 8501) and any localhost origin during development
+# ── CORS — reads FRONTEND_URL from environment for production ─────────────────
+# Set FRONTEND_URL in Railway to your deployed Streamlit service URL
+_frontend_url = os.getenv("FRONTEND_URL", "").strip()
+_allowed_origins = [
+    "http://localhost:8501",
+    "http://127.0.0.1:8501",
+    "http://localhost:3000",
+]
+if _frontend_url:
+    _allowed_origins.append(_frontend_url)
+    logger.info(f"🌐 CORS allowed origin added: {_frontend_url}")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8501",
-        "http://127.0.0.1:8501",
-        "http://localhost:3000",
-        "http://localhost:8000",
-    ],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -105,12 +112,11 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 @app.get("/health", tags=["system"])
 def health_check():
     """
-    Return a simple liveness indicator.
-
-    Used by the Streamlit dashboard to confirm the backend is reachable.
+    Liveness indicator used by Railway health checks and the Streamlit dashboard.
     Returns 200 with status='ok' when the API is running.
     """
     return {"status": "ok", "service": "AntiGravity API", "version": "1.0.0"}
 
 
-logger.info("AntiGravity API ready.  Docs: http://localhost:8000/docs")
+_port = os.getenv("PORT", "8000")
+logger.info(f"🚀 AntiGravity API ready — listening on 0.0.0.0:{_port} | Docs: /docs")

@@ -5,7 +5,8 @@ import time
 import requests
 import streamlit as st
 
-API = "http://localhost:8000"
+import os
+API = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
