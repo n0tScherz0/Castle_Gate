@@ -9,12 +9,15 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
-from backend.db.database import Base, engine
+from backend.db.database import Base, engine, SessionLocal
 from backend.routes.auth import router as auth_router
 from backend.routes.discovery import router as discovery_router
 from backend.routes.history import router as history_router
 from backend.routes.upload import router as upload_router
+from backend.routes.matching import router as matching_router
 
 load_dotenv()
 
@@ -29,9 +32,35 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 (BASE_DIR / "storage" / "uploads").mkdir(parents=True, exist_ok=True)
 (BASE_DIR / "storage" / "candidates").mkdir(parents=True, exist_ok=True)
+(BASE_DIR / "static" / "frame_previews").mkdir(parents=True, exist_ok=True)
+(BASE_DIR / "storage" / "embedding_cache").mkdir(parents=True, exist_ok=True)
 
 # ── Create all DB tables ──────────────────────────────────────────────────────
 Base.metadata.create_all(bind=engine)
+
+# ── Create match_results table (additive — does not drop existing tables) ─────
+with SessionLocal() as _db:
+    _db.execute(text("""
+        CREATE TABLE IF NOT EXISTS match_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_video_path TEXT NOT NULL,
+            candidate_video_path TEXT NOT NULL,
+            final_similarity_score REAL,
+            visual_similarity_score REAL,
+            temporal_sequence_score REAL,
+            partial_overlap_score REAL,
+            edit_robustness_score REAL,
+            metadata_support_score REAL,
+            classification_label TEXT,
+            confidence_score REAL,
+            recommended_action TEXT,
+            explanation_summary TEXT,
+            platform_decision TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """))
+    _db.commit()
+
 logger.info("Database tables initialised.")
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
@@ -66,6 +95,10 @@ app.include_router(auth_router)
 app.include_router(upload_router)
 app.include_router(discovery_router)
 app.include_router(history_router)
+app.include_router(matching_router)
+
+# ── Static file serving (frame previews) ─────────────────────────────────────
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
 # ── Health check ──────────────────────────────────────────────────────────────

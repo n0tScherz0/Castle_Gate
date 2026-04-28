@@ -440,7 +440,7 @@ def page_results():
         for q in d.get("queries_used", []):
             st.markdown(f"- `{q}`")
 
-    # Candidates
+    # Candidates from discovery
     cands = d.get("candidates", [])
     st.markdown(f"### 🎬 Candidates ({len(cands)})")
     if not cands:
@@ -464,21 +464,271 @@ def page_results():
               </div>
             </div>""", unsafe_allow_html=True)
 
-    # Placeholder future cards
-    st.markdown("### 🔮 Coming Soon")
-    pc1, pc2, pc3 = st.columns(3)
-    for col, title, icon in [
-        (pc1,"Match Score","🎯"),
-        (pc2,"Decision Engine","⚖️"),
-        (pc3,"Risk Analytics","📊"),
-    ]:
-        with col:
-            st.markdown(f"""
-            <div class="metric-card" style="opacity:.55">
-              <div style="font-size:2rem">{icon}</div>
-              <div style="font-weight:600;margin:8px 0 4px">{title}</div>
-              <span class="badge badge-warn">COMING SOON</span>
-            </div>""", unsafe_allow_html=True)
+    # ── Matching Engine Section ───────────────────────────────────────────────
+    st.markdown("---")
+    st.markdown("### 🎯 Video Matching Engine")
+
+    # Collect downloaded candidate paths for matching
+    downloaded_paths = []
+    # Also get the source video path from the upload
+    source_path = ""
+
+    # Try to find the source upload path
+    upload_info = api_get(f"/results/{vid}")
+    if upload_info and upload_info.status_code == 200:
+        for c in cands:
+            lp = c.get("local_path", "")
+            if lp and not lp.endswith(".stub.txt") and lp.strip():
+                downloaded_paths.append(lp)
+
+    # Source video path lookup — try storage/uploads directory
+    import os
+    possible_upload_dirs = [
+        os.path.join("storage", "uploads"),
+    ]
+    for udir in possible_upload_dirs:
+        if os.path.isdir(udir):
+            for fname in os.listdir(udir):
+                if vid in fname:
+                    source_path = os.path.join(udir, fname)
+                    break
+
+    # Allow manual override
+    col_src, col_opts = st.columns([2, 1])
+    with col_src:
+        source_path_input = st.text_input(
+            "Source Video Path",
+            value=source_path,
+            key="match_source_path",
+            help="Path to the uploaded source video file.",
+        )
+    with col_opts:
+        interval = st.number_input("Frame Interval (s)", min_value=0.25, max_value=5.0,
+                                   value=1.0, step=0.25, key="match_interval")
+        scene_detect = st.checkbox("Use Scene Detection", value=False, key="match_scene")
+
+    if downloaded_paths:
+        st.caption(f"📁 {len(downloaded_paths)} downloaded candidate(s) available for matching.")
+    else:
+        st.warning("No downloaded candidates found. Run the discovery pipeline first or ensure candidates have local paths.")
+
+    # Run Matching button
+    if st.button("🚀 Run Matching Engine", use_container_width=True, key="btn_run_matching",
+                 disabled=not (source_path_input and downloaded_paths)):
+        with st.spinner("Running matching engine... This may take a few minutes."):
+            match_r = requests.post(
+                f"{API}/match",
+                json={
+                    "source_video_path": source_path_input,
+                    "candidate_video_paths": downloaded_paths,
+                    "frame_interval_seconds": interval,
+                    "use_scene_detection": scene_detect,
+                    "top_k_frame_pairs": 5,
+                },
+                timeout=600,
+            )
+            if match_r.status_code == 200:
+                st.session_state["match_results"] = match_r.json()
+                st.success("Matching complete!")
+            else:
+                try:
+                    detail = match_r.json().get("detail", "Matching failed.")
+                except Exception:
+                    detail = f"Matching failed (HTTP {match_r.status_code})"
+                st.error(detail)
+
+    # Display matching results if available
+    match_data = st.session_state.get("match_results")
+    if match_data:
+        _render_matching_results(match_data)
+
+
+def _render_matching_results(match_data: dict):
+    """Render the full matching engine results UI."""
+
+    # ── Platform Decision Banner ─────────────────────────────────────────────
+    pd = match_data.get("platform_decision", {})
+    decision = pd.get("decision", "No Action")
+    reason = pd.get("reason", "")
+
+    decision_colors = {
+        "Remove": ("#dc2626", "#450a0a", "#fca5a5"),
+        "Send to Manual Review": ("#d97706", "#451a03", "#fcd34d"),
+        "No Action": ("#16a34a", "#052e16", "#86efac"),
+    }
+    bg_color, border_color, text_color = decision_colors.get(decision, ("#16a34a", "#052e16", "#86efac"))
+
+    decision_icons = {
+        "Remove": "🚨",
+        "Send to Manual Review": "⚠️",
+        "No Action": "✅",
+    }
+    icon = decision_icons.get(decision, "ℹ️")
+
+    st.markdown(f"""
+    <div style="
+        background: linear-gradient(135deg, {border_color} 0%, {border_color}dd 100%);
+        border: 2px solid {bg_color};
+        border-radius: 14px;
+        padding: 20px 24px;
+        margin: 16px 0 24px;
+        text-align: center;
+    ">
+        <div style="font-size: 2rem; margin-bottom: 6px">{icon}</div>
+        <div style="font-size: 1.5rem; font-weight: 800; color: {text_color}; margin-bottom: 8px">
+            Platform Decision: {decision}
+        </div>
+        <div style="color: #d1d5db; font-size: 0.9rem">{reason}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── Summary metrics ──────────────────────────────────────────────────────
+    results = match_data.get("results", [])
+    errors = match_data.get("errors", [])
+    proc_time = match_data.get("processing_time_seconds", 0)
+
+    mc1, mc2, mc3, mc4 = st.columns(4)
+    mc1.metric("Candidates Evaluated", match_data.get("candidates_evaluated", 0))
+    mc2.metric("Processing Time", f"{proc_time:.1f}s")
+
+    strong_ct = sum(1 for r in results if r.get("classification_label") == "Strong Match")
+    match_ct = sum(1 for r in results if r.get("classification_label") == "Match")
+    mc3.metric("Strong Matches", strong_ct)
+    mc4.metric("Matches", match_ct)
+
+    if errors:
+        with st.expander(f"⚠️ Errors ({len(errors)})", expanded=False):
+            for e in errors:
+                st.warning(e)
+
+    # ── Ranked Candidate List ────────────────────────────────────────────────
+    st.markdown("### 📊 Matching Results (Ranked)")
+
+    label_colors = {
+        "Strong Match": ("#dc2626", "#450a0a"),
+        "Match":        ("#f59e0b", "#451a03"),
+        "Weak Match":   ("#eab308", "#422006"),
+        "Unrelated":    ("#6b7280", "#1f2937"),
+    }
+
+    action_colors = {
+        "Remove Immediately": "#ef4444",
+        "Review Manually":    "#f59e0b",
+        "Monitor":            "#3b82f6",
+        "Ignore":             "#6b7280",
+    }
+
+    for idx, r in enumerate(results):
+        final_score = r.get("final_similarity_score", 0)
+        label = r.get("classification_label", "Unrelated")
+        confidence = r.get("confidence_score", 0)
+        action = r.get("recommended_action", "Ignore")
+        explanation = r.get("explanation_summary", "")
+        cand_path = r.get("candidate_video_path", "")
+
+        lbl_fg, lbl_bg = label_colors.get(label, ("#6b7280", "#1f2937"))
+        act_color = action_colors.get(action, "#6b7280")
+
+        # Score bar color gradient
+        if final_score >= 85:
+            bar_color = "#ef4444"
+        elif final_score >= 65:
+            bar_color = "#f59e0b"
+        elif final_score >= 40:
+            bar_color = "#eab308"
+        else:
+            bar_color = "#6b7280"
+
+        # Candidate card
+        st.markdown(f"""
+        <div class="cand-card" style="border-left: 4px solid {lbl_fg};">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+            <div style="font-weight:700;color:#f1f5f9;font-size:1rem">
+              Candidate #{idx + 1}
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <span style="
+                background:{lbl_bg};color:{lbl_fg};
+                padding:4px 12px;border-radius:20px;
+                font-size:.75rem;font-weight:700;letter-spacing:.03em
+              ">{label}</span>
+              <span style="
+                background:transparent;border:1px solid {act_color};color:{act_color};
+                padding:4px 12px;border-radius:20px;
+                font-size:.72rem;font-weight:600
+              ">{action}</span>
+            </div>
+          </div>
+
+          <!-- Score Bar -->
+          <div style="margin-bottom:10px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span style="color:#94a3b8;font-size:.78rem;font-weight:500">Similarity Score</span>
+              <span style="color:#f1f5f9;font-weight:800;font-size:1.1rem">{final_score:.1f}/100</span>
+            </div>
+            <div style="background:#1e293b;border-radius:8px;height:10px;overflow:hidden">
+              <div style="
+                background:linear-gradient(90deg, {bar_color}88, {bar_color});
+                width:{min(final_score, 100):.1f}%;height:100%;border-radius:8px;
+                transition:width .5s ease
+              "></div>
+            </div>
+          </div>
+
+          <!-- Confidence & Path -->
+          <div style="display:flex;gap:16px;margin-bottom:8px;flex-wrap:wrap">
+            <span style="color:#94a3b8;font-size:.8rem">
+              Confidence: <strong style="color:#e2e8f0">{confidence:.0%}</strong>
+            </span>
+            <span style="color:#475569;font-size:.75rem;word-break:break-all">{cand_path}</span>
+          </div>
+
+          <!-- Explanation -->
+          <div style="
+            background:#0f1623;border-radius:8px;padding:10px 14px;
+            color:#94a3b8;font-size:.82rem;line-height:1.5;margin-bottom:4px;
+            border-left:3px solid #1e3a5f
+          ">{explanation}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        # Sub-score breakdown in an expander
+        with st.expander(f"📈 Sub-Score Breakdown — Candidate #{idx + 1}", expanded=False):
+            ss_cols = st.columns(5)
+            sub_labels = [
+                ("Visual", r.get("visual_similarity_score", 0)),
+                ("Temporal", r.get("temporal_sequence_score", 0)),
+                ("Overlap", r.get("partial_overlap_score", 0)),
+                ("Robustness", r.get("edit_robustness_score", 0)),
+                ("Metadata", r.get("metadata_support_score", 0)),
+            ]
+            for col, (lbl, val) in zip(ss_cols, sub_labels):
+                with col:
+                    st.markdown(f"""
+                    <div style="text-align:center;padding:8px;background:#0f1623;border-radius:8px">
+                      <div style="font-size:1.3rem;font-weight:800;color:#60a5fa">{val:.1f}</div>
+                      <div style="font-size:.7rem;color:#64748b;margin-top:2px">{lbl}</div>
+                    </div>""", unsafe_allow_html=True)
+
+            # Weight indicators
+            st.caption("Weights: Visual 40% · Temporal 25% · Overlap 20% · Robustness 10% · Metadata 5%")
+
+        # Frame pair previews
+        frame_pairs = r.get("top_frame_pairs", [])
+        if frame_pairs:
+            with st.expander(f"🖼️ Matched Frame Pairs — Candidate #{idx + 1}", expanded=(label in ("Strong Match", "Match"))):
+                for fp_idx, fp in enumerate(frame_pairs):
+                    fp_cols = st.columns([1, 1])
+                    with fp_cols[0]:
+                        src_url = f"{API}{fp['source_frame_path']}"
+                        st.image(src_url, caption=f"Source @ {fp['source_frame_timestamp']:.1f}s", use_container_width=True)
+                    with fp_cols[1]:
+                        cand_url = f"{API}{fp['candidate_frame_path']}"
+                        st.image(cand_url, caption=f"Candidate @ {fp['candidate_frame_timestamp']:.1f}s", use_container_width=True)
+                    st.caption(f"Similarity: **{fp['similarity_score']:.4f}**")
+                    if fp_idx < len(frame_pairs) - 1:
+                        st.divider()
+
 
 # ── Page 4: History ───────────────────────────────────────────────────────────
 def page_history():
