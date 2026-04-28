@@ -10,8 +10,10 @@ import requests
 import streamlit as st
 
 import os
-API = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
-
+API = os.getenv("BACKEND_URL", "")
+if not API:
+    raise Exception("BACKEND_URL is not set")
+API = API.rstrip("/")
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="AntiGravity · Sports Discovery",
