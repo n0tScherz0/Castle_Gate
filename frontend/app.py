@@ -1,3 +1,7 @@
+import os
+
+os.environ["STREAMLIT_SERVER_HEADLESS"] = "true"
+os.environ["STREAMLIT_SERVER_RUN_ON_SAVE"] = "false"
 # frontend/app.py
 # Purpose: Streamlit entry point — auth gate + 6-page dark-theme SaaS dashboard.
 
